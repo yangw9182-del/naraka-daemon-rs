@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch: {}
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (stable, x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Build release
+        shell: pwsh
+        run: |
+          cargo build --release --locked 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content build.log -Tail 80
+            exit $LASTEXITCODE
+          }
+
+      - name: Show exe info
+        shell: pwsh
+        run: |
+          Get-Item target\release\naraka-daemon.exe | Select-Object FullName, Length
+          Get-FileHash target\release\naraka-daemon.exe -Algorithm SHA256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: naraka-daemon-windows-x64
+          path: target/release/naraka-daemon.exe
+          if-no-files-found: error
+          retention-days: 30

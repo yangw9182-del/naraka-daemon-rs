@@ -1,0 +1,670 @@
+//! Win32 / COM / WMI / Shell 封装。全部调用集中在单线程主循环里。
+
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use windows::core::{Interface, BOOL, BSTR, PCWSTR, PWSTR};
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
+};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IBindCtx, IDispatch, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::{
+    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
+};
+use windows::Win32::System::Variant::{VariantClear, VARIANT};
+use windows::Win32::System::Wmi::{ISWbemLocator, ISWbemServices, SWbemLocator};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+    SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, ShowWindow,
+    GW_OWNER, SW_HIDE, WM_CLOSE,
+};
+
+use crate::util::{file_name, stem};
+
+#[derive(Clone, Debug)]
+pub struct BasicProc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub ws: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub exe: String,
+    pub cmd: String,
+    pub ws: u64,
+}
+
+unsafe fn read_u16(p: *const u8) -> u16 {
+    (p as *const u16).read_unaligned()
+}
+unsafe fn read_u32(p: *const u8) -> u32 {
+    (p as *const u32).read_unaligned()
+}
+unsafe fn read_usize(p: *const u8) -> usize {
+    (p as *const usize).read_unaligned()
+}
+
+/// 一次 NtQuerySystemInformation 快照（不含 exe/cmd，速度快，用于 4 秒轮询）。
+pub fn basic_snapshot() -> Vec<BasicProc> {
+    unsafe {
+        let mut size: usize = 1 << 20;
+        for _ in 0..6 {
+            let words = size.div_ceil(8);
+            let mut buf: Vec<u64> = vec![0u64; words];
+            let bytes_len = words * 8;
+            let mut ret: u32 = 0;
+            let status = NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr() as *mut c_void,
+                bytes_len as u32,
+                &mut ret,
+            );
+            if status.0 < 0 {
+                let want = (ret as usize).saturating_add(65536);
+                size = if want > bytes_len {
+                    want
+                } else {
+                    bytes_len * 2
+                };
+                continue;
+            }
+            let base = buf.as_ptr() as *const u8;
+            let mut off: usize = 0;
+            let mut out = Vec::new();
+            loop {
+                if off + 160 > bytes_len {
+                    break;
+                }
+                let p = base.add(off);
+                let next = read_u32(p);
+                let name_len = read_u16(p.add(56)) as usize;
+                let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
+                let name = if name_len > 0 && !name_ptr.is_null() {
+                    let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
+                    String::from_utf16_lossy(sl)
+                } else {
+                    String::new()
+                };
+                let pid = read_usize(p.add(80)) as u32;
+                let ppid = read_usize(p.add(88)) as u32;
+                let ws = read_usize(p.add(144)) as u64;
+                out.push(BasicProc {
+                    pid,
+                    ppid,
+                    name,
+                    ws,
+                });
+                if next == 0 {
+                    break;
+                }
+                off = match off.checked_add(next as usize) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if off >= bytes_len {
+                    break;
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+}
+
+unsafe fn query_exe_handle(h: HANDLE) -> String {
+    let mut buf = vec![0u16; 32768];
+    let mut size = buf.len() as u32;
+    match QueryFullProcessImageNameW(
+        h,
+        PROCESS_NAME_FORMAT(0),
+        PWSTR(buf.as_mut_ptr()),
+        &mut size,
+    ) {
+        Ok(()) => String::from_utf16_lossy(&buf[..size as usize]),
+        Err(_) => String::new(),
+    }
+}
+
+unsafe fn query_cmd_handle(h: HANDLE) -> String {
+    let mut size: usize = 32768;
+    for _ in 0..3 {
+        let words = size.div_ceil(8);
+        let mut buf: Vec<u64> = vec![0u64; words];
+        let bytes_len = words * 8;
+        let mut ret: u32 = 0;
+        let status = NtQueryInformationProcess(
+            h,
+            ProcessCommandLineInformation,
+            buf.as_mut_ptr() as *mut c_void,
+            bytes_len as u32,
+            &mut ret,
+        );
+        if status.0 < 0 {
+            if (ret as usize) > bytes_len {
+                size = (ret as usize) + 64;
+                continue;
+            }
+            if bytes_len < 65536 {
+                size = bytes_len + 4096;
+                continue;
+            }
+            return String::new();
+        }
+        let p = buf.as_ptr() as *const u8;
+        let length = read_u16(p) as usize;
+        let ptr = (p.add(8) as *const *const u16).read_unaligned();
+        if length == 0 || ptr.is_null() {
+            return String::new();
+        }
+        let sl = std::slice::from_raw_parts(ptr, length / 2);
+        return String::from_utf16_lossy(sl);
+    }
+    String::new()
+}
+
+/// 查询单个进程的 (exe 全路径, 命令行)。
+pub fn query_proc_strings(pid: u32) -> (String, String) {
+    unsafe {
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => return (String::new(), String::new()),
+        };
+        let exe = query_exe_handle(h);
+        let cmd = query_cmd_handle(h);
+        let _ = CloseHandle(h);
+        (exe, cmd)
+    }
+}
+
+/// 只查 exe 路径（游戏检测用）。
+pub fn query_exe(pid: u32) -> String {
+    unsafe {
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => return String::new(),
+        };
+        let exe = query_exe_handle(h);
+        let _ = CloseHandle(h);
+        exe
+    }
+}
+
+/// 全量进程快照（等价 Win32_Process：ProcessId/ParentProcessId/Name/ExecutablePath/CommandLine/WorkingSet）。
+pub fn full_snapshot() -> Vec<ProcEntry> {
+    let basic = basic_snapshot();
+    basic
+        .into_iter()
+        .map(|b| {
+            let (exe, cmd) = query_proc_strings(b.pid);
+            let mut name = b.name;
+            if name.is_empty() {
+                match b.pid {
+                    0 => name = "Idle".to_string(),
+                    4 => name = "System".to_string(),
+                    _ => {
+                        if !exe.is_empty() {
+                            name = file_name(&exe).to_string();
+                        }
+                    }
+                }
+            }
+            ProcEntry {
+                pid: b.pid,
+                ppid: b.ppid,
+                name,
+                exe,
+                cmd,
+                ws: b.ws,
+            }
+        })
+        .collect()
+}
+
+/// 按进程名（去扩展名、忽略大小写）列出进程。
+pub fn pids_by_base(base: &str) -> Vec<u32> {
+    basic_snapshot()
+        .into_iter()
+        .filter(|b| stem(&b.name).eq_ignore_ascii_case(base))
+        .map(|b| b.pid)
+        .collect()
+}
+
+pub fn process_exists(pid: u32) -> bool {
+    basic_snapshot().iter().any(|b| b.pid == pid)
+}
+
+/// Get-PortListenPid 等价：返回在指定端口 LISTEN 的进程 PID。
+pub fn port_listen_pids(ports: &[u16]) -> Vec<u32> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    unsafe {
+        let mut size: u32 = 0;
+        let rc = GetExtendedTcpTable(None, &mut size, false, 2, TCP_TABLE_OWNER_PID_ALL, 0);
+        if rc != 0 && rc != ERROR_INSUFFICIENT_BUFFER.0 {
+            return Vec::new();
+        }
+        if size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = GetExtendedTcpTable(
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut size,
+            false,
+            2,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if rc != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if buf.len() < 4 {
+            return out;
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        for i in 0..count {
+            let off = 4 + i * 24;
+            if off + 24 > buf.len() {
+                break;
+            }
+            let state = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            if state != MIB_TCP_STATE_LISTEN.0 as u32 {
+                continue;
+            }
+            let local_port = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            let host_port = ((local_port & 0xFF) << 8) | ((local_port >> 8) & 0xFF);
+            let owning_pid = u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
+            if owning_pid > 0 && ports.iter().any(|p| *p as u32 == host_port) {
+                out.push(owning_pid);
+            }
+        }
+        out
+    }
+}
+
+pub struct OwnedMutex {
+    pub _handle: HANDLE,
+}
+
+/// 尝试获取单实例互斥体。成功返回 Some(OwnedMutex)，已有实例持有返回 None。
+pub fn acquire_mutex(name: &str) -> Option<OwnedMutex> {
+    unsafe {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).ok()?;
+        // 与 PowerShell 的 WaitOne(0) 等价：存在但未被持有的互斥体也能拿到。
+        let r = WaitForSingleObject(h, 0);
+        if r.0 == 0 || r.0 == 0x80 {
+            Some(OwnedMutex { _handle: h })
+        } else {
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+}
+
+pub fn hide_own_console() {
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.0.is_null() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn set_own_below_normal() {
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Get-IdleSeconds 等价：距最后一次键鼠输入的秒数（32 位 TickCount 回绕语义）。
+pub fn idle_seconds() -> i64 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if !GetLastInputInfo(&mut lii).as_bool() {
+            return 0;
+        }
+        let now = windows::Win32::System::SystemInformation::GetTickCount();
+        let ms = now.wrapping_sub(lii.dwTime);
+        (ms / 1000) as i64
+    }
+}
+
+pub fn terminate_pid(pid: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| err_text(&e))?;
+        let r = TerminateProcess(h, 1);
+        let _ = CloseHandle(h);
+        r.map_err(|e| err_text(&e))
+    }
+}
+
+pub fn set_process_high(pid: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| err_text(&e))?;
+        let r = SetPriorityClass(h, HIGH_PRIORITY_CLASS);
+        let _ = CloseHandle(h);
+        r.map_err(|e| err_text(&e))
+    }
+}
+
+pub fn err_text(e: &windows::core::Error) -> String {
+    e.to_string()
+}
+
+/// 等进程退出最多 ms 毫秒。打不开句柄或等待失败返回 Err（调用方 sleep 5s）。
+pub fn wait_pid_exit(pid: u32, ms: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(
+            windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(0x00100000)
+                | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+        .map_err(|e| err_text(&e))?;
+        let r = WaitForSingleObject(h, ms);
+        let _ = CloseHandle(h);
+        if r.0 == 0xFFFFFFFF {
+            Err("WaitForSingleObject failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 用 CreateProcessW 启动进程，返回 PID。cmdline 必须含可执行文件名（首 token）。
+pub fn create_process(cmdline: &str, workdir: Option<&str>, hidden: bool) -> Result<u32, String> {
+    unsafe {
+        let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_w: Option<Vec<u16>> =
+            workdir.map(|d| d.encode_utf16().chain(std::iter::once(0)).collect());
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        if hidden {
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE.0 as u16;
+        }
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let cwd_param = match &cwd_w {
+            Some(w) => PCWSTR(w.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        let res = CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            cwd_param,
+            &si,
+            &mut pi,
+        );
+        match res {
+            Ok(()) => {
+                let pid = pi.dwProcessId;
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+                Ok(pid)
+            }
+            Err(e) => Err(err_text(&e)),
+        }
+    }
+}
+
+struct EnumCtx {
+    pid: u32,
+    hwnd: HWND,
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumCtx);
+    let mut wpid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+    if wpid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
+        let owner_null = match GetWindow(hwnd, GW_OWNER) {
+            Ok(owner) => owner.0.is_null(),
+            Err(_) => true,
+        };
+        if owner_null {
+            ctx.hwnd = hwnd;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+/// 等价 CloseMainWindow：找该 PID 的可见无 owner 顶层窗口，发 WM_CLOSE。
+pub fn close_main_window(pid: u32) {
+    unsafe {
+        let mut ctx = EnumCtx {
+            pid,
+            hwnd: HWND(std::ptr::null_mut()),
+        };
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+        if !ctx.hwnd.0.is_null() {
+            let _ = PostMessageW(Some(ctx.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn sleep_secs(s: u64) {
+    std::thread::sleep(Duration::from_secs(s));
+}
+
+pub fn sleep_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+// ---------------------------------------------------------------------------
+// WMI 亮度（root\wmi / WmiMonitorBrightness.CurrentBrightness）
+// ---------------------------------------------------------------------------
+
+const BRIGHTNESS_TTL_SECS: f64 = 60.0;
+
+pub fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn connect_services() -> windows::core::Result<ISWbemServices> {
+    unsafe {
+        let locator: ISWbemLocator = CoCreateInstance(
+            &SWbemLocator,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )?;
+        locator.ConnectServer(
+            &BSTR::from("."),
+            &BSTR::from("root\\wmi"),
+            &BSTR::new(),
+            &BSTR::new(),
+            &BSTR::new(),
+            &BSTR::new(),
+            0,
+            None::<&IDispatch>,
+        )
+    }
+}
+
+unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
+    let inner = &*v.Anonymous.Anonymous;
+    let vt = inner.vt.0 as u32;
+    let u = &inner.Anonymous;
+    match vt {
+        3 => Some(u.lVal),                                // VT_I4
+        2 => Some(u.iVal as i32),                         // VT_I2
+        19 => Some(u.ulVal as i32),                       // VT_UI4
+        18 => Some(u.uiVal as i32),                       // VT_UI2
+        17 => Some(u.bVal as i32),                        // VT_UI1
+        16 => Some(u.cVal as i32),                        // VT_I1
+        20 => Some(u.llVal as i32),                       // VT_I8
+        21 => Some(u.ullVal as i32),                      // VT_UI8
+        11 => Some(if u.boolVal.0 != 0 { 1 } else { 0 }), // VT_BOOL
+        5 => Some(u.dblVal as i32),                       // VT_R8
+        _ => None,
+    }
+}
+
+fn query_brightness(svc: &ISWbemServices) -> windows::core::Result<Option<i32>> {
+    unsafe {
+        let set = svc.ExecQuery(
+            &BSTR::from("SELECT * FROM WmiMonitorBrightness"),
+            &BSTR::from("WQL"),
+            0,
+            None::<&IDispatch>,
+        )?;
+        let count = set.Count()?;
+        if count <= 0 {
+            return Ok(None);
+        }
+        let obj = set.ItemIndex(0)?;
+        let props = obj.Properties_()?;
+        let prop = props.Item(&BSTR::from("CurrentBrightness"), 0)?;
+        let mut var: VARIANT = prop.Value()?;
+        let val = variant_to_i32(&var);
+        let _ = VariantClear(&mut var);
+        Ok(val)
+    }
+}
+
+pub struct Brightness {
+    cache_value: Option<i32>,
+    cache_at: Option<Instant>,
+    services: Option<ISWbemServices>,
+}
+
+impl Brightness {
+    pub fn new() -> Self {
+        Self {
+            cache_value: None,
+            cache_at: None,
+            services: None,
+        }
+    }
+
+    /// Get-ScreenBrightness 等价：force=false 时 60 秒缓存（含 null 结果）。
+    pub fn get(&mut self, force: bool) -> Option<i32> {
+        if !force {
+            if let Some(at) = self.cache_at {
+                if at.elapsed().as_secs_f64() < BRIGHTNESS_TTL_SECS {
+                    return self.cache_value;
+                }
+            }
+        }
+        let v = self.query();
+        self.cache_value = v;
+        self.cache_at = Some(Instant::now());
+        v
+    }
+
+    fn query(&mut self) -> Option<i32> {
+        for _ in 0..2 {
+            if self.services.is_none() {
+                match connect_services() {
+                    Ok(s) => self.services = Some(s),
+                    Err(_) => return None,
+                }
+            }
+            let res = match self.services.as_ref() {
+                Some(svc) => query_brightness(svc),
+                None => return None,
+            };
+            match res {
+                Ok(v) => return v,
+                Err(_) => {
+                    self.services = None;
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shell:AppsFolder 枚举（Get-StartApps 等价）
+// ---------------------------------------------------------------------------
+
+unsafe fn pwstr_take<F: FnOnce() -> windows::core::Result<PWSTR>>(f: F) -> Option<String> {
+    let p = f().ok()?;
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as *const c_void));
+    Some(s.unwrap_or_default())
+}
+
+/// 列出「开始菜单应用」的 (显示名, AppID/AUMID)。
+pub fn list_start_apps() -> Vec<(String, String)> {
+    unsafe {
+        let mut out = Vec::new();
+        let folder: IShellItem = match SHGetKnownFolderItem(
+            &FOLDERID_AppsFolder,
+            windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0),
+            None,
+        ) {
+            Ok(f) => f,
+            Err(_) => return out,
+        };
+        let enumerator: IEnumShellItems =
+            match folder.BindToHandler(None::<&IBindCtx>, &BHID_EnumItems) {
+                Ok(e) => e,
+                Err(_) => return out,
+            };
+        for _ in 0..2000 {
+            let mut item: Option<IShellItem> = None;
+            let mut fetched: u32 = 0;
+            let res = enumerator.Next(std::slice::from_mut(&mut item), Some(&mut fetched));
+            if res.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = item else { break };
+            let name = pwstr_take(|| item.GetDisplayName(SIGDN_NORMALDISPLAY)).unwrap_or_default();
+            let mut app_id = String::new();
+            if let Ok(item2) = item.cast::<IShellItem2>() {
+                if let Some(s) = pwstr_take(|| item2.GetString(&PKEY_AppUserModel_ID)) {
+                    app_id = s;
+                }
+            }
+            if !app_id.is_empty() {
+                out.push((name, app_id));
+            }
+        }
+        out
+    }
+}
