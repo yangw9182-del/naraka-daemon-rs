@@ -72,8 +72,89 @@ fn age_hours_since_created(created_at: &str) -> Option<f64> {
     Some((now - created).num_milliseconds() as f64 / 3_600_000.0)
 }
 
+/// -EnsureRunning 轻量看门狗（由计划任务每 5 分钟触发一次，经 wscript 隐藏启动）：
+/// 只做 OpenMutexW + WaitForSingleObject(0) + CloseHandle 探测单实例互斥体，
+/// 不创建对象、不枚举进程（仅互斥体打不开时兜底）、不写日志；
+/// 守护还活着就毫秒级退出；只有确认守护不在时才隐藏拉起守护并记一条日志。
+fn ensure_running(cfg: &Config) -> i32 {
+    win::suppress_error_ui();
+    win::hide_own_console();
+    let (need_start, probe_err) = match win::mutex_state(win::DAEMON_MUTEX) {
+        win::MutexState::Held => (false, 0u32),
+        win::MutexState::NotHeld => (true, 0),
+        // 互斥体打不开（例如权限受限）：退而看有没有 naraka-daemon 进程，避免误判重复拉起
+        win::MutexState::Unknown(code) => {
+            (!win::other_process_with_base_exists("naraka-daemon"), code)
+        }
+    };
+    if !need_start {
+        return 0;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            write_log(
+                &cfg.watcher_log,
+                "ERROR",
+                &format!("看门狗：取自身路径失败: {e}"),
+            );
+            return 1;
+        }
+    };
+    let extra = if probe_err != 0 {
+        format!("（互斥体探测错误 {probe_err}）")
+    } else {
+        String::new()
+    };
+    // 优先走开机自启 vbs（wscript 隐藏拉起，参数与开机自启完全一致）；vbs 缺失再直接隐藏启动 exe。
+    let startup_dir = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"));
+    let vbs = startup_dir.map(|d| d.join("naraka-boost-watcher.vbs"));
+    let mut result: Result<(), String> = Err("未尝试拉起".to_string());
+    if let Some(vbs_path) = vbs {
+        if vbs_path.exists() {
+            let cmdline = format!(
+                "wscript.exe //B //Nologo \"{}\"",
+                vbs_path.to_string_lossy()
+            );
+            result = win::create_process(&cmdline, None, true).map(|_| ());
+        }
+    }
+    if result.is_err() {
+        let cmdline = format!(
+            "\"{}\" -IdleSeconds {} -BrightnessMax {} -IdleReturnSeconds {}",
+            exe.to_string_lossy(),
+            cfg.idle_seconds,
+            cfg.brightness_max,
+            cfg.idle_return_seconds
+        );
+        let wd = exe.parent().and_then(|p| p.to_str());
+        result = win::create_process(&cmdline, wd, true).map(|_| ());
+    }
+    match result {
+        Ok(()) => {
+            write_log(
+                &cfg.watcher_log,
+                "WARN",
+                &format!("看门狗：未检测到守护在运行{extra}，已重新拉起守护。"),
+            );
+            0
+        }
+        Err(msg) => {
+            write_log(
+                &cfg.watcher_log,
+                "ERROR",
+                &format!("看门狗：拉起守护失败: {msg}"),
+            );
+            1
+        }
+    }
+}
+
 fn run_daemon(cfg: Config) -> i32 {
     win::com_init();
+    win::suppress_error_ui();
     win::hide_own_console();
     win::set_own_below_normal();
 
@@ -104,7 +185,7 @@ fn run_daemon(cfg: Config) -> i32 {
     }
 
     // 单实例互斥体
-    let mutex = win::acquire_mutex("Global\\NarakaBoostDaemon_v1");
+    let mutex = win::acquire_mutex(win::DAEMON_MUTEX);
     if mutex.is_none() {
         write_log(&cfg.idle_log, "WARN", "已有单进程守护在运行，本实例退出。");
         return 0;
@@ -512,7 +593,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::parse_args(&args);
     cfg.finalize(exe_dir());
-    let code = run_daemon(cfg);
+    let code = if cfg.ensure_running {
+        // 看门狗模式：参数里没带 -IdleSeconds 等时 cfg 里已是默认值 600/5/20；
+        // 但若带了 -IdleSeconds 等参数，只看 cfg 字段（与 -List 不冲突：不会进 run_daemon）
+        ensure_running(&cfg)
+    } else {
+        run_daemon(cfg)
+    };
     std::process::exit(code);
 }
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub list: bool,
+    pub ensure_running: bool,
     pub keep_work_apps_flag: bool,
     pub kill_game_viewer: bool,
     pub kill_face_unlock: bool,
@@ -49,6 +50,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             list: false,
+            ensure_running: false,
             keep_work_apps_flag: false,
             kill_game_viewer: false,
             kill_face_unlock: false,
@@ -135,6 +137,7 @@ impl Config {
             };
             match lname.as_str() {
                 "list" => c.list = true,
+                "ensurerunning" => c.ensure_running = true,
                 "keepworkapps" => c.keep_work_apps_flag = true,
                 "killgameviewer" => c.kill_game_viewer = true,
                 "killfaceunlock" => c.kill_face_unlock = true,

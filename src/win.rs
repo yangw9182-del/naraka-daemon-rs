@@ -17,14 +17,19 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IBindCtx, IDispatch, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::Console::{FreeConsole, GetConsoleWindow};
+use windows::Win32::System::Diagnostics::Debug::{
+    SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+    THREAD_ERROR_MODE,
+};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
-    SetPriorityClass, TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
-    HIGH_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
-    STARTF_USESHOWWINDOW, STARTUPINFOW,
+    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenMutexW, OpenProcess,
+    QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
 use windows::Win32::System::Wmi::{ISWbemLocator, ISWbemServices, SWbemLocator};
@@ -40,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::util::{file_name, stem};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BasicProc {
     pub pid: u32,
     pub ppid: u32,
@@ -68,13 +73,22 @@ unsafe fn read_usize(p: *const u8) -> usize {
     (p as *const usize).read_unaligned()
 }
 
-/// 一次 NtQuerySystemInformation 快照（不含 exe/cmd，速度快，用于 4 秒轮询）。
-pub fn basic_snapshot() -> Vec<BasicProc> {
+/// 用调用方提供的 scratch 缓冲填充进程快照（看门狗复用同一块内存，避免每次开 1MB 堆）。
+/// `initial_size` 为首次尝试的字节数；返回实际占用的字节数（失败返回 0）。
+pub fn fill_basic_snapshot(
+    buf: &mut Vec<u64>,
+    out: &mut Vec<BasicProc>,
+    initial_size: usize,
+) -> usize {
+    out.clear();
     unsafe {
-        let mut size: usize = 1 << 20;
+        let mut size: usize = initial_size.max(64 * 1024);
         for _ in 0..6 {
             let words = size.div_ceil(8);
-            let mut buf: Vec<u64> = vec![0u64; words];
+            if buf.len() < words {
+                buf.resize(words, 0);
+            }
+            buf[..words].fill(0);
             let bytes_len = words * 8;
             let mut ret: u32 = 0;
             let status = NtQuerySystemInformation(
@@ -92,9 +106,14 @@ pub fn basic_snapshot() -> Vec<BasicProc> {
                 };
                 continue;
             }
+            // ret 返回实际需要的字节数（成功时可能为 0），据此裁剪下次的初始大小
+            let used = if (ret as usize) > 64 * 1024 && (ret as usize) <= bytes_len {
+                ret as usize
+            } else {
+                bytes_len.min(256 * 1024)
+            };
             let base = buf.as_ptr() as *const u8;
             let mut off: usize = 0;
-            let mut out = Vec::new();
             loop {
                 if off + 160 > bytes_len {
                     break;
@@ -103,21 +122,17 @@ pub fn basic_snapshot() -> Vec<BasicProc> {
                 let next = read_u32(p);
                 let name_len = read_u16(p.add(56)) as usize;
                 let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
-                let name = if name_len > 0 && !name_ptr.is_null() {
-                    let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
-                    String::from_utf16_lossy(sl)
-                } else {
-                    String::new()
+                let mut proc = BasicProc {
+                    pid: read_usize(p.add(80)) as u32,
+                    ppid: read_usize(p.add(88)) as u32,
+                    name: String::new(),
+                    ws: read_usize(p.add(144)) as u64,
                 };
-                let pid = read_usize(p.add(80)) as u32;
-                let ppid = read_usize(p.add(88)) as u32;
-                let ws = read_usize(p.add(144)) as u64;
-                out.push(BasicProc {
-                    pid,
-                    ppid,
-                    name,
-                    ws,
-                });
+                if name_len > 0 && !name_ptr.is_null() {
+                    let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
+                    proc.name = String::from_utf16_lossy(sl);
+                }
+                out.push(proc);
                 if next == 0 {
                     break;
                 }
@@ -129,10 +144,18 @@ pub fn basic_snapshot() -> Vec<BasicProc> {
                     break;
                 }
             }
-            return out;
+            return used;
         }
-        Vec::new()
+        0
     }
+}
+
+/// 一次 NtQuerySystemInformation 快照（不含 exe/cmd，速度快，用于 4 秒轮询）。
+pub fn basic_snapshot() -> Vec<BasicProc> {
+    let mut buf: Vec<u64> = Vec::new();
+    let mut out: Vec<BasicProc> = Vec::new();
+    fill_basic_snapshot(&mut buf, &mut out, 1 << 20);
+    out
 }
 
 unsafe fn query_exe_handle(h: HANDLE) -> String {
@@ -308,6 +331,48 @@ pub fn port_listen_pids(ports: &[u16]) -> Vec<u32> {
     }
 }
 
+/// 单实例守护互斥体名（主守护持有；-EnsureRunning 看门狗只探测它）。
+pub const DAEMON_MUTEX: &str = "Global\\NarakaBoostDaemon_v1";
+
+pub enum MutexState {
+    /// 有存活实例持有它
+    Held,
+    /// 对象不存在（或无人持有）——守护不在
+    NotHeld,
+    /// 打不开（拒绝访问等），不能据此判断
+    Unknown(u32),
+}
+
+/// 轻量探测命名互斥体是否正被持有：只做 OpenMutexW + WaitForSingleObject(0) + CloseHandle。
+/// 不创建对象，所以不会留下任何内核对象；开销远低于枚举进程。
+pub fn mutex_state(name: &str) -> MutexState {
+    unsafe {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr())) {
+            Ok(h) => {
+                let r = WaitForSingleObject(h, 0);
+                let _ = CloseHandle(h);
+                // WAIT_OBJECT_0(0)：拿到了所有权，说明之前没人持有，关闭句柄即释放；
+                // WAIT_ABANDONED(0x80)：前任持有者已死，同样视为无人持有。
+                if r.0 == 0 || r.0 == 0x80 {
+                    MutexState::NotHeld
+                } else {
+                    MutexState::Held
+                }
+            }
+            Err(e) => {
+                let code = (e.code().0 & 0xFFFF) as u32;
+                if code == 2 {
+                    // ERROR_FILE_NOT_FOUND：对象不存在
+                    MutexState::NotHeld
+                } else {
+                    MutexState::Unknown(code)
+                }
+            }
+        }
+    }
+}
+
 pub struct OwnedMutex {
     pub _handle: HANDLE,
 }
@@ -328,13 +393,36 @@ pub fn acquire_mutex(name: &str) -> Option<OwnedMutex> {
     }
 }
 
+/// 隐藏控制台并脱离 conhost（守护/看门狗模式）。
+/// 1) 有控制台窗口先 SW_HIDE，避免任何可见闪烁；
+/// 2) FreeConsole 让 conhost.exe（~6MB）随最后一个客户端退出而结束，常驻内存不再背着它；
+/// 3) Conhost 在唯一客户端退出时曾把残留窗口以"可见"状态保留一瞬，先隐藏再脱离即可避免。
 pub fn hide_own_console() {
     unsafe {
         let hwnd = GetConsoleWindow();
         if !hwnd.0.is_null() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        let _ = FreeConsole();
     }
+}
+
+/// 把进程级错误模式设为不弹任何系统对话框（写失败无介质、异常时无弹窗）。
+pub fn suppress_error_ui() {
+    unsafe {
+        let mode = THREAD_ERROR_MODE(
+            SEM_FAILCRITICALERRORS.0 | SEM_NOGPFAULTERRORBOX.0 | SEM_NOOPENFILEERRORBOX.0,
+        );
+        let _ = SetErrorMode(mode);
+    }
+}
+
+/// 是否存在另一个名为 `<base>.exe` 的进程（忽略本进程）。仅看门狗在互斥体无法判断时兜底用。
+pub fn other_process_with_base_exists(base: &str) -> bool {
+    let me = std::process::id();
+    basic_snapshot()
+        .iter()
+        .any(|b| b.pid != me && stem(&b.name).eq_ignore_ascii_case(base))
 }
 
 pub fn set_own_below_normal() {
@@ -424,13 +512,19 @@ pub fn create_process(cmdline: &str, workdir: Option<&str>, hidden: bool) -> Res
             Some(w) => PCWSTR(w.as_ptr()),
             None => PCWSTR::null(),
         };
+        // hidden（恢复控制台程序）：SW_HIDE + CREATE_NO_WINDOW，从无控制台进程拉起时也不闪黑窗
+        let flags = if hidden {
+            CREATE_NO_WINDOW
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
         let res = CreateProcessW(
             PCWSTR::null(),
             Some(PWSTR(cmd_w.as_mut_ptr())),
             None,
             None,
             false,
-            PROCESS_CREATION_FLAGS(0),
+            flags,
             None,
             cwd_param,
             &si,
