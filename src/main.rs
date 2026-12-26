@@ -376,6 +376,8 @@ fn run_daemon(cfg: Config) -> i32 {
                         d.log("INFO", "没有需要恢复的进程。");
                     }
                     restore_items.clear();
+                    // 游戏会话结束后清空状态文件（清理时写入的待恢复清单已完成恢复，不再残留）
+                    state::clear_idle_state(&d.cfg.state_file);
                     win::trim_working_set();
                     Ok(())
                 })();

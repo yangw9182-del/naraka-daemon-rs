@@ -16,8 +16,9 @@ use crate::util::{
     ws_to_mb,
 };
 use crate::win::{
-    close_main_window, create_process, full_snapshot, idle_seconds, list_start_apps, pids_by_base,
-    port_listen_pids, process_exists, sleep_ms, sleep_secs, terminate_pid, ProcEntry,
+    close_main_window, create_process_as, full_snapshot, idle_seconds, list_start_apps,
+    pids_by_base, port_listen_pids, process_exists, shell_window_pid, sleep_ms, sleep_secs,
+    terminate_pid, ProcEntry,
 };
 
 #[derive(Clone, Debug)]
@@ -623,7 +624,8 @@ fn start_restore_item(item: &RestoreItem) -> Result<Option<u32>, String> {
             let cmd = format!("explorer.exe shell:AppsFolder\\{app_id}");
             let _ = item_args;
             // 无 PID，但给 explorer 传异常也算失败
-            create_process(&cmd, None, false).map_err(|e| format!("无法运行此命令: {e}"))?;
+            create_process_as(&cmd, None, false, shell_window_pid())
+                .map_err(|e| format!("无法运行此命令: {e}"))?;
             return Ok(None);
         }
         // 直接启动 exe 的回退（失败后继续走普通分支，与原逻辑一致）
@@ -654,7 +656,10 @@ fn direct_start(exe: &str, args: &str, workdir: Option<&str>, hidden: bool) -> R
         cmd.push(' ');
         cmd.push_str(args);
     }
-    create_process(&cmd, workdir, hidden).map_err(|e| format!("无法运行此命令: {e}。"))
+    // 恢复的 GUI 应用让 explorer.exe 当父进程：不再挂在 naraka-daemon 进程树下，
+    // 任务管理器/监控工具不会把它们的占用算到守护头上。隐藏启动的控制台程序仍直接挂本进程。
+    let parent = if hidden { None } else { shell_window_pid() };
+    create_process_as(&cmd, workdir, hidden, parent).map_err(|e| format!("无法运行此命令: {e}。"))
 }
 
 /// Restore-Items 等价：返回 (ok, fail)。

@@ -24,11 +24,14 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenMutexW, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess, WaitForSingleObject,
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
+    HIGH_PRIORITY_CLASS, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATE_PROCESS,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
+    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTF_USESHOWWINDOW, STARTUPINFOEXW, STARTUPINFOW,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
@@ -39,8 +42,8 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, ShowWindow,
-    GW_OWNER, SW_HIDE, WM_CLOSE,
+    EnumWindows, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, ShowWindow, GW_OWNER, SW_HIDE, WM_CLOSE,
 };
 
 use crate::util::{file_name, stem};
@@ -497,6 +500,33 @@ pub fn wait_pid_exit(pid: u32, ms: u32) -> Result<(), String> {
 
 /// 用 CreateProcessW 启动进程，返回 PID。cmdline 必须含可执行文件名（首 token）。
 pub fn create_process(cmdline: &str, workdir: Option<&str>, hidden: bool) -> Result<u32, String> {
+    create_process_as(cmdline, workdir, hidden, None)
+}
+
+/// 当前桌面外壳（explorer.exe）的 PID，用于让恢复的应用挂到 explorer 进程树下，
+/// 不再作为 naraka-daemon 的子进程被任务管理器/监控工具算作守护的占用。
+pub fn shell_window_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetShellWindow();
+        if !hwnd.0.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                return Some(pid);
+            }
+        }
+    }
+    pids_by_base("explorer").into_iter().next()
+}
+
+/// CreateProcessW，可选指定父进程（PROC_THREAD_ATTRIBUTE_PARENT_PROCESS）。
+/// 指定父进程失败（打开父进程/属性列表出错）时自动回退为普通 CreateProcessW。
+pub fn create_process_as(
+    cmdline: &str,
+    workdir: Option<&str>,
+    hidden: bool,
+    parent_pid: Option<u32>,
+) -> Result<u32, String> {
     unsafe {
         let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
         let cwd_w: Option<Vec<u16>> =
@@ -507,7 +537,6 @@ pub fn create_process(cmdline: &str, workdir: Option<&str>, hidden: bool) -> Res
             si.dwFlags = STARTF_USESHOWWINDOW;
             si.wShowWindow = SW_HIDE.0 as u16;
         }
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let cwd_param = match &cwd_w {
             Some(w) => PCWSTR(w.as_ptr()),
             None => PCWSTR::null(),
@@ -518,18 +547,77 @@ pub fn create_process(cmdline: &str, workdir: Option<&str>, hidden: bool) -> Res
         } else {
             PROCESS_CREATION_FLAGS(0)
         };
-        let res = CreateProcessW(
-            PCWSTR::null(),
-            Some(PWSTR(cmd_w.as_mut_ptr())),
-            None,
-            None,
-            false,
-            flags,
-            None,
-            cwd_param,
-            &si,
-            &mut pi,
-        );
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        // 尝试带上父进程属性（父进程=explorer）；任何一步失败都回退普通启动
+        let mut parent_handle: Option<HANDLE> = None;
+        let mut attr_buf: Vec<usize> = Vec::new();
+        if let Some(ppid) = parent_pid {
+            if let Ok(h) = OpenProcess(PROCESS_CREATE_PROCESS, false, ppid) {
+                let mut size: usize = 0;
+                let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+                if size > 0 {
+                    let words = size.div_ceil(std::mem::size_of::<usize>());
+                    attr_buf = vec![0usize; words];
+                    let list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
+                    if InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).is_ok() {
+                        let ok = UpdateProcThreadAttribute(
+                            list,
+                            0,
+                            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                            Some(&h as *const HANDLE as *const c_void),
+                            std::mem::size_of::<HANDLE>(),
+                            None,
+                            None,
+                        )
+                        .is_ok();
+                        if ok {
+                            parent_handle = Some(h);
+                        } else {
+                            DeleteProcThreadAttributeList(list);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut siex: STARTUPINFOEXW = std::mem::zeroed();
+        siex.StartupInfo = si;
+        let res = if parent_handle.is_some() {
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
+            siex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            siex.lpAttributeList = list;
+            let r = CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags | EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                cwd_param,
+                &siex.StartupInfo,
+                &mut pi,
+            );
+            DeleteProcThreadAttributeList(list);
+            r
+        } else {
+            CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                cwd_param,
+                &siex.StartupInfo,
+                &mut pi,
+            )
+        };
+        if let Some(h) = parent_handle {
+            let _ = CloseHandle(h);
+        }
         match res {
             Ok(()) => {
                 let pid = pi.dwProcessId;
