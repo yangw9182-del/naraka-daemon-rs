@@ -724,20 +724,6 @@ pub fn restore_items(cfg: &Config, log_path: &Path, items: &[RestoreItem]) -> (u
     (ok, fail)
 }
 
-/// 供主循环自愈判定：清理记录里哪些进程名的进程当前还在运行。
-pub fn alive_count(items: &[RestoreItem]) -> usize {
-    let mut count = 0;
-    for it in items {
-        if it.name.is_empty() {
-            continue;
-        }
-        if !pids_by_base(&it.name).is_empty() {
-            count += 1;
-        }
-    }
-    count
-}
-
 /// 休眠辅助（供 daemon 使用，避免未使用导入警告）。
 #[allow(dead_code)]
 pub fn helpers_in_use(ip: &str) -> bool {

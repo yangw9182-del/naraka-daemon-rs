@@ -28,6 +28,8 @@ struct Daemon {
     cfg: Config,
     log_target: LogTarget,
     brightness: Brightness,
+    /// 主循环每轮只刷新一次进程快照，游戏检测/自愈判定都复用它（避免重复 NtQuerySystemInformation + 堆分配）
+    snapshot: win::SnapshotCache,
     cleaned: Vec<RestoreItem>,
     bks_after: i64,
     next_trim_at: Instant,
@@ -219,6 +221,7 @@ fn run_daemon(cfg: Config) -> i32 {
         cfg,
         log_target: LogTarget::Idle,
         brightness: Brightness::new(),
+        snapshot: win::SnapshotCache::new(),
         cleaned: Vec::new(),
         bks_after: 0,
         next_trim_at: Instant::now() + Duration::from_secs(600),
@@ -266,7 +269,8 @@ fn run_daemon(cfg: Config) -> i32 {
             d.next_trim_at = Instant::now() + Duration::from_secs(600);
         }
 
-        // 3) 游戏检测
+        // 3) 游戏检测（本轮只刷新一次进程快照，后续复用）
+        d.snapshot.refresh();
         if let Some(game_pid) = get_game_proc(&mut d) {
             d.game_seen = true;
             if game_pid != d.last_session_pid {
@@ -293,10 +297,9 @@ fn run_daemon(cfg: Config) -> i32 {
                         "INFO",
                         "游戏已启动，先把空闲清理关掉的进程恢复，交给游戏会话处理。",
                     );
-                    let items = d.cleaned.clone();
+                    let items = std::mem::take(&mut d.cleaned);
                     let (ok, fail) = plan::restore_items(&d.cfg, &d.current_log(), &items);
                     d.log("INFO", &format!("恢复完成：成功 {ok}，失败 {fail}"));
-                    d.cleaned.clear();
                     state::clear_idle_state(&d.cfg.state_file);
                     d.bks_after = 0;
                 }
@@ -440,7 +443,7 @@ fn run_daemon(cfg: Config) -> i32 {
         }
 
         // 5) 自愈：记录里的进程其实都已在运行 → 清空等待状态
-        let alive = plan::alive_count(&d.cleaned);
+        let alive = d.snapshot.alive_any(&d.cleaned);
         if alive >= d.cleaned.len() {
             let n = d.cleaned.len();
             d.log(
@@ -498,11 +501,10 @@ fn run_daemon(cfg: Config) -> i32 {
                         n
                     ),
                 );
-                let items = d.cleaned.clone();
+                let items = std::mem::take(&mut d.cleaned);
                 let (ok, fail) = plan::restore_items(&d.cfg, &d.current_log(), &items);
                 let lvl = if fail == 0 { "OK" } else { "WARN" };
                 d.log(lvl, &format!("恢复完成：成功 {ok}，失败 {fail}"));
-                d.cleaned.clear();
                 state::clear_idle_state(&d.cfg.state_file);
                 d.bks_after = 0;
                 win::trim_working_set();
@@ -525,11 +527,10 @@ fn run_daemon(cfg: Config) -> i32 {
                         n
                     ),
                 );
-                let items = d.cleaned.clone();
+                let items = std::mem::take(&mut d.cleaned);
                 let (ok, fail) = plan::restore_items(&d.cfg, &d.current_log(), &items);
                 let lvl = if fail == 0 { "OK" } else { "WARN" };
                 d.log(lvl, &format!("恢复完成：成功 {ok}，失败 {fail}"));
-                d.cleaned.clear();
                 state::clear_idle_state(&d.cfg.state_file);
                 d.bks_after = 0;
                 win::sleep_secs(5);
@@ -567,7 +568,7 @@ fn proc_name_of(pid: u32) -> Option<String> {
 
 /// Get-GameProc 等价：按名匹配游戏进程 + 路径须含 GamePathPattern（读不到路径视为命中）。
 fn get_game_proc(d: &mut Daemon) -> Option<u32> {
-    let pids = win::pids_by_base(&d.cfg.game_process);
+    let pids = d.snapshot.pids_by_base(&d.cfg.game_process);
     for pid in pids {
         let path = win::query_exe(pid);
         if !d.cfg.game_path_pattern.is_empty()

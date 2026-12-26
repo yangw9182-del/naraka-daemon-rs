@@ -1,7 +1,8 @@
 //! Win32 / COM / WMI / Shell 封装。全部调用集中在单线程主循环里。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::core::{Interface, BOOL, BSTR, PCWSTR, PWSTR};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
@@ -26,7 +27,7 @@ use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     InitializeProcThreadAttributeList, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
-    SetPriorityClass, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    SetPriorityClass, Sleep, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
     HIGH_PRIORITY_CLASS, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATE_PROCESS,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
@@ -76,14 +77,14 @@ unsafe fn read_usize(p: *const u8) -> usize {
     (p as *const usize).read_unaligned()
 }
 
-/// 用调用方提供的 scratch 缓冲填充进程快照（看门狗复用同一块内存，避免每次开 1MB 堆）。
+/// 用调用方提供的 scratch 缓冲填充进程快照（看门狗/守护复用同一块内存，避免每次新开堆）。
 /// `initial_size` 为首次尝试的字节数；返回实际占用的字节数（失败返回 0）。
+/// 复用 `out` 里已有条目（保留其 String 容量），避免每轮为每个进程重新分配名字。
 pub fn fill_basic_snapshot(
     buf: &mut Vec<u64>,
     out: &mut Vec<BasicProc>,
     initial_size: usize,
 ) -> usize {
-    out.clear();
     unsafe {
         let mut size: usize = initial_size.max(64 * 1024);
         for _ in 0..6 {
@@ -91,7 +92,6 @@ pub fn fill_basic_snapshot(
             if buf.len() < words {
                 buf.resize(words, 0);
             }
-            buf[..words].fill(0);
             let bytes_len = words * 8;
             let mut ret: u32 = 0;
             let status = NtQuerySystemInformation(
@@ -117,6 +117,7 @@ pub fn fill_basic_snapshot(
             };
             let base = buf.as_ptr() as *const u8;
             let mut off: usize = 0;
+            let mut idx: usize = 0;
             loop {
                 if off + 160 > bytes_len {
                     break;
@@ -125,17 +126,35 @@ pub fn fill_basic_snapshot(
                 let next = read_u32(p);
                 let name_len = read_u16(p.add(56)) as usize;
                 let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
-                let mut proc = BasicProc {
-                    pid: read_usize(p.add(80)) as u32,
-                    ppid: read_usize(p.add(88)) as u32,
-                    name: String::new(),
-                    ws: read_usize(p.add(144)) as u64,
-                };
-                if name_len > 0 && !name_ptr.is_null() {
-                    let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
-                    proc.name = String::from_utf16_lossy(sl);
+                let pid = read_usize(p.add(80)) as u32;
+                let ppid = read_usize(p.add(88)) as u32;
+                let ws = read_usize(p.add(144)) as u64;
+                if idx < out.len() {
+                    let proc = &mut out[idx];
+                    proc.pid = pid;
+                    proc.ppid = ppid;
+                    proc.ws = ws;
+                    proc.name.clear();
+                    if name_len > 0 && !name_ptr.is_null() {
+                        let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
+                        for ch in char::decode_utf16(sl.iter().copied()) {
+                            proc.name.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+                        }
+                    }
+                } else {
+                    let mut name = String::new();
+                    if name_len > 0 && !name_ptr.is_null() {
+                        let sl = std::slice::from_raw_parts(name_ptr, name_len / 2);
+                        name = String::from_utf16_lossy(sl);
+                    }
+                    out.push(BasicProc {
+                        pid,
+                        ppid,
+                        name,
+                        ws,
+                    });
                 }
-                out.push(proc);
+                idx += 1;
                 if next == 0 {
                     break;
                 }
@@ -147,69 +166,164 @@ pub fn fill_basic_snapshot(
                     break;
                 }
             }
+            out.truncate(idx);
             return used;
         }
         0
     }
 }
 
-/// 一次 NtQuerySystemInformation 快照（不含 exe/cmd，速度快，用于 4 秒轮询）。
-pub fn basic_snapshot() -> Vec<BasicProc> {
-    let mut buf: Vec<u64> = Vec::new();
-    let mut out: Vec<BasicProc> = Vec::new();
-    fill_basic_snapshot(&mut buf, &mut out, 1 << 20);
-    out
+/// 可复用的进程快照缓存：同一块 NtQuerySystemInformation 缓冲 + 同一组 BasicProc，
+/// 每轮只做必要的一次枚举，后续匹配都在内存里完成，不再重复进内核/分配。
+pub struct SnapshotCache {
+    buf: Vec<u64>,
+    hint: usize,
+    pub procs: Vec<BasicProc>,
+}
+
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SnapshotCache {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            hint: 256 * 1024,
+            procs: Vec::new(),
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let used = fill_basic_snapshot(&mut self.buf, &mut self.procs, self.hint.max(64 * 1024));
+        if used > 0 {
+            self.hint = used.clamp(64 * 1024, 1024 * 1024);
+        }
+    }
+
+    pub fn pids_by_base(&self, base: &str) -> Vec<u32> {
+        self.procs
+            .iter()
+            .filter(|b| stem(&b.name).eq_ignore_ascii_case(base))
+            .map(|b| b.pid)
+            .collect()
+    }
+
+    pub fn has_pid(&self, pid: u32) -> bool {
+        self.procs.iter().any(|b| b.pid == pid)
+    }
+
+    pub fn other_with_base(&self, base: &str, exclude_pid: u32) -> bool {
+        self.procs
+            .iter()
+            .any(|b| b.pid != exclude_pid && stem(&b.name).eq_ignore_ascii_case(base))
+    }
+
+    /// 统计 items 里哪些进程名当前有进程在跑（全部用同一份快照判定，不再逐个重新枚举）。
+    pub fn alive_any(&self, items: &[crate::state::RestoreItem]) -> usize {
+        let mut count = 0usize;
+        for it in items {
+            if it.name.is_empty() {
+                continue;
+            }
+            let base = stem(&it.name);
+            if self
+                .procs
+                .iter()
+                .any(|b| stem(&b.name).eq_ignore_ascii_case(base))
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+thread_local! {
+    static SNAP_CACHE: RefCell<SnapshotCache> = RefCell::new(SnapshotCache::new());
+}
+
+/// 在复用的线程内快照缓存上刷新一次并执行闭包（供非主循环路径与单测使用）。
+fn with_snapshot<R>(f: impl FnOnce(&SnapshotCache) -> R) -> R {
+    SNAP_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.refresh();
+        f(&c)
+    })
+}
+
+thread_local! {
+    static EXE_BUF: RefCell<Vec<u16>> = RefCell::new(vec![0u16; 4096]);
+    static CMD_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 4096]);
 }
 
 unsafe fn query_exe_handle(h: HANDLE) -> String {
-    let mut buf = vec![0u16; 32768];
-    let mut size = buf.len() as u32;
-    match QueryFullProcessImageNameW(
-        h,
-        PROCESS_NAME_FORMAT(0),
-        PWSTR(buf.as_mut_ptr()),
-        &mut size,
-    ) {
-        Ok(()) => String::from_utf16_lossy(&buf[..size as usize]),
-        Err(_) => String::new(),
-    }
+    EXE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            let mut size = buf.len() as u32;
+            match QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            ) {
+                Ok(()) => return String::from_utf16_lossy(&buf[..size as usize]),
+                Err(_) => {
+                    // 缓冲不够时扩大一次再试（常规路径 4K 足够，不会走到这里）
+                    if buf.len() < 32768 {
+                        buf.resize(32768, 0);
+                        continue;
+                    }
+                    return String::new();
+                }
+            }
+        }
+    })
 }
 
 unsafe fn query_cmd_handle(h: HANDLE) -> String {
-    let mut size: usize = 32768;
-    for _ in 0..3 {
-        let words = size.div_ceil(8);
-        let mut buf: Vec<u64> = vec![0u64; words];
-        let bytes_len = words * 8;
-        let mut ret: u32 = 0;
-        let status = NtQueryInformationProcess(
-            h,
-            ProcessCommandLineInformation,
-            buf.as_mut_ptr() as *mut c_void,
-            bytes_len as u32,
-            &mut ret,
-        );
-        if status.0 < 0 {
-            if (ret as usize) > bytes_len {
-                size = (ret as usize) + 64;
-                continue;
+    CMD_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut size: usize = 32768;
+        for _ in 0..3 {
+            let words = size.div_ceil(8);
+            if buf.len() < words {
+                buf.resize(words, 0);
             }
-            if bytes_len < 65536 {
-                size = bytes_len + 4096;
-                continue;
+            let bytes_len = words * 8;
+            let mut ret: u32 = 0;
+            let status = NtQueryInformationProcess(
+                h,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr() as *mut c_void,
+                bytes_len as u32,
+                &mut ret,
+            );
+            if status.0 < 0 {
+                if (ret as usize) > bytes_len {
+                    size = (ret as usize) + 64;
+                    continue;
+                }
+                if bytes_len < 65536 {
+                    size = bytes_len + 4096;
+                    continue;
+                }
+                return String::new();
             }
-            return String::new();
+            let p = buf.as_ptr() as *const u8;
+            let length = read_u16(p) as usize;
+            let ptr = (p.add(8) as *const *const u16).read_unaligned();
+            if length == 0 || ptr.is_null() {
+                return String::new();
+            }
+            let sl = std::slice::from_raw_parts(ptr, length / 2);
+            return String::from_utf16_lossy(sl);
         }
-        let p = buf.as_ptr() as *const u8;
-        let length = read_u16(p) as usize;
-        let ptr = (p.add(8) as *const *const u16).read_unaligned();
-        if length == 0 || ptr.is_null() {
-            return String::new();
-        }
-        let sl = std::slice::from_raw_parts(ptr, length / 2);
-        return String::from_utf16_lossy(sl);
-    }
-    String::new()
+        String::new()
+    })
 }
 
 /// 查询单个进程的 (exe 全路径, 命令行)。
@@ -240,8 +354,9 @@ pub fn query_exe(pid: u32) -> String {
 }
 
 /// 全量进程快照（等价 Win32_Process：ProcessId/ParentProcessId/Name/ExecutablePath/CommandLine/WorkingSet）。
+/// 只在清理/恢复等低频路径使用；基础列表复用线程内快照缓存，不额外分配 1MB。
 pub fn full_snapshot() -> Vec<ProcEntry> {
-    let basic = basic_snapshot();
+    let basic = with_snapshot(|s| s.procs.clone());
     basic
         .into_iter()
         .map(|b| {
@@ -272,15 +387,11 @@ pub fn full_snapshot() -> Vec<ProcEntry> {
 
 /// 按进程名（去扩展名、忽略大小写）列出进程。
 pub fn pids_by_base(base: &str) -> Vec<u32> {
-    basic_snapshot()
-        .into_iter()
-        .filter(|b| stem(&b.name).eq_ignore_ascii_case(base))
-        .map(|b| b.pid)
-        .collect()
+    with_snapshot(|s| s.pids_by_base(base))
 }
 
 pub fn process_exists(pid: u32) -> bool {
-    basic_snapshot().iter().any(|b| b.pid == pid)
+    with_snapshot(|s| s.has_pid(pid))
 }
 
 /// Get-PortListenPid 等价：返回在指定端口 LISTEN 的进程 PID。
@@ -423,9 +534,7 @@ pub fn suppress_error_ui() {
 /// 是否存在另一个名为 `<base>.exe` 的进程（忽略本进程）。仅看门狗在互斥体无法判断时兜底用。
 pub fn other_process_with_base_exists(base: &str) -> bool {
     let me = std::process::id();
-    basic_snapshot()
-        .iter()
-        .any(|b| b.pid != me && stem(&b.name).eq_ignore_ascii_case(base))
+    with_snapshot(|s| s.other_with_base(base, me))
 }
 
 pub fn set_own_below_normal() {
@@ -667,11 +776,15 @@ pub fn close_main_window(pid: u32) {
 }
 
 pub fn sleep_secs(s: u64) {
-    std::thread::sleep(Duration::from_secs(s));
+    unsafe {
+        Sleep(s.saturating_mul(1000).min(u32::MAX as u64) as u32);
+    }
 }
 
 pub fn sleep_ms(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
+    unsafe {
+        Sleep(ms.min(u32::MAX as u64) as u32);
+    }
 }
 
 // ---------------------------------------------------------------------------
