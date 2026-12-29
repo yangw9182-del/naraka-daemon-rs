@@ -44,6 +44,9 @@ struct Daemon {
     /// 手动一键切换事件句柄（-Toggle / 桌面按钮 SetEvent 后由主循环消费）
     toggle_event: Option<HANDLE>,
     last_toggle_at: Option<Instant>,
+    /// 手动切换刚恢复过软件：在下一次键鼠输入（空闲秒数回落）之前不再触发空闲清理，
+    /// 避免“熄屏空闲时点恢复 → 4 秒后又被空闲清理杀掉”的来回抖动。
+    manual_restore_hold: bool,
 }
 
 impl Daemon {
@@ -285,19 +288,39 @@ fn handle_toggle(d: &mut Daemon) {
             }
         }
         let n_items = cleaned.len();
-        toggle_log(
-            d,
-            "OK",
-            &format!(
-                "手动切换：已关闭 {} 个进程（{} 项），已记录待恢复清单；之后亮度回升或启动游戏会自动恢复。",
-                n_proc, n_items
-            ),
-        );
-        if n_items > 0 {
+        // 只有当前亮度确实很低（≤ 上限，比如夜里关屏/熄屏）时，才把清单交给“等亮度回升自动恢复”；
+        // 白天亮屏时手动关闭不进入亮度等待，否则约 30 秒后亮度复核会把它立刻又全部拉起。
+        // 两种情况都会写入状态文件与应用目录缓存，再次点击按钮即可按记录恢复。
+        let bri_now = if n_items > 0 {
+            d.brightness.get(false)
+        } else {
+            None
+        };
+        let dark_now = matches!(bri_now, Some(b) if b <= d.cfg.brightness_max);
+        if n_items > 0 && dark_now {
+            toggle_log(
+                d,
+                "OK",
+                &format!(
+                    "手动切换：已关闭 {} 个进程（{} 项），已记录待恢复清单；之后亮度回升或启动游戏会自动恢复，再次点击也可恢复。",
+                    n_proc, n_items
+                ),
+            );
             d.cleaned = cleaned;
             d.bks_after = 0;
-            d.last_bri_now = None;
+            d.last_bri_now = bri_now;
             d.next_bri_check_at = Some(Instant::now() + Duration::from_secs(30));
+        } else {
+            toggle_log(
+                d,
+                "OK",
+                &format!(
+                    "手动切换：已关闭 {} 个进程（{} 项），已记录待恢复清单；再次点击即可恢复。",
+                    n_proc, n_items
+                ),
+            );
+            d.cleaned.clear();
+            d.bks_after = 0;
         }
         win::trim_working_set();
     } else {
@@ -328,6 +351,7 @@ fn handle_toggle(d: &mut Daemon) {
         state::clear_idle_state(&d.cfg.state_file);
         d.cleaned.clear();
         d.bks_after = 0;
+        d.manual_restore_hold = true;
         win::trim_working_set();
     }
 }
@@ -461,6 +485,7 @@ fn run_daemon(cfg: Config) -> i32 {
         dm_last_ignored_pid: 0,
         toggle_event,
         last_toggle_at: None,
+        manual_restore_hold: false,
     };
 
     // 重启接手：24h 内未恢复的状态继续等亮度回升
@@ -655,8 +680,12 @@ fn run_daemon(cfg: Config) -> i32 {
 
         // 4) 低亮度空闲清理
         let idle = win::idle_seconds();
+        if d.manual_restore_hold && idle < d.cfg.idle_seconds {
+            // 手动切换恢复后，等到出现新的键鼠输入才解除“暂停空闲清理”保护
+            d.manual_restore_hold = false;
+        }
         if d.cleaned.is_empty() {
-            if idle >= d.cfg.idle_seconds {
+            if !d.manual_restore_hold && idle >= d.cfg.idle_seconds {
                 let bri_idle = d.brightness.get(false);
                 let should = bri_idle.map(|b| b <= d.cfg.brightness_max).unwrap_or(false);
                 if should {
