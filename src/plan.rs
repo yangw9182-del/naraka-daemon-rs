@@ -527,6 +527,20 @@ pub fn invoke_cleanup(cfg: &Config, log_path: &Path, plan: &[PlanItem]) -> Vec<R
             }
         }
     }
+    // 把本次记录的待恢复清单并入应用目录缓存（naraka_apps_catalog.json），
+    // 供“手动一键切换”即使状态文件已清空也能按名单恢复最近关过的软件。
+    {
+        let mut catalog = crate::state::read_catalog(&cfg.apps_catalog_file);
+        for it in &restore_items {
+            let key = it.name.to_lowercase();
+            if let Some(pos) = catalog.iter().position(|x| x.name.to_lowercase() == key) {
+                catalog[pos] = it.clone();
+            } else {
+                catalog.push(it.clone());
+            }
+        }
+        crate::state::write_catalog(&cfg.apps_catalog_file, &catalog);
+    }
     restore_items
 }
 

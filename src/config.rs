@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub list: bool,
     pub ensure_running: bool,
+    pub toggle: bool,
     pub keep_work_apps_flag: bool,
     pub kill_game_viewer: bool,
     pub kill_face_unlock: bool,
@@ -33,6 +34,9 @@ pub struct Config {
     pub watcher_log: PathBuf,
     pub off_file: PathBuf,
     pub state_file: PathBuf,
+    pub toggle_log: PathBuf,
+    pub request_file: PathBuf,
+    pub apps_catalog_file: PathBuf,
 
     // 预设生效后的 daemonOrig*
     pub orig_keep_work_apps: bool,
@@ -51,6 +55,7 @@ impl Default for Config {
         Self {
             list: false,
             ensure_running: false,
+            toggle: false,
             keep_work_apps_flag: false,
             kill_game_viewer: false,
             kill_face_unlock: false,
@@ -76,6 +81,9 @@ impl Default for Config {
             watcher_log: PathBuf::new(),
             off_file: PathBuf::new(),
             state_file: PathBuf::new(),
+            toggle_log: PathBuf::new(),
+            request_file: PathBuf::new(),
+            apps_catalog_file: PathBuf::new(),
             orig_keep_work_apps: false,
             orig_protect_ports: Vec::new(),
             orig_protect_patterns: Vec::new(),
@@ -138,6 +146,7 @@ impl Config {
             match lname.as_str() {
                 "list" => c.list = true,
                 "ensurerunning" => c.ensure_running = true,
+                "toggle" | "manualtoggle" => c.toggle = true,
                 "keepworkapps" => c.keep_work_apps_flag = true,
                 "killgameviewer" => c.kill_game_viewer = true,
                 "killfaceunlock" => c.kill_face_unlock = true,
@@ -289,6 +298,9 @@ impl Config {
         self.watcher_log = base_dir.join("naraka_watcher.log");
         self.off_file = base_dir.join("naraka_watcher.off");
         self.state_file = state_path;
+        self.toggle_log = base_dir.join("naraka_toggle.log");
+        self.request_file = base_dir.join("naraka_toggle.request");
+        self.apps_catalog_file = base_dir.join("naraka_apps_catalog.json");
 
         // 捕获 daemonOrig*（预设已生效之后的值，与 PS L1302-1304 相同）
         self.orig_keep_work_apps = self.keep_work_apps_flag;
@@ -370,6 +382,14 @@ mod tests {
         assert_eq!(c.watcher_log, PathBuf::from(r"D:\d\naraka_watcher.log"));
         assert_eq!(c.off_file, PathBuf::from(r"D:\d\naraka_watcher.off"));
         assert_eq!(c.state_file, PathBuf::from(r"D:\d\naraka_idle_state.json"));
+        assert_eq!(c.toggle_log, PathBuf::from(r"D:\d\naraka_toggle.log"));
+        assert_eq!(c.request_file, PathBuf::from(r"D:\d\naraka_toggle.request"));
+        assert_eq!(
+            c.apps_catalog_file,
+            PathBuf::from(r"D:\d\naraka_apps_catalog.json")
+        );
+        let t = Config::parse_args(&["-Toggle".to_string()]);
+        assert!(t.toggle);
         // set_game_profile 后名单与 idle 相同（orig 已含预设）
         c.set_game_profile();
         assert!(!c.idle_mode);

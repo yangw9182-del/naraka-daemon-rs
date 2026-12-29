@@ -17,6 +17,7 @@ use config::Config;
 use log::{bri_num_text, bri_text, write_log};
 use state::RestoreItem;
 use win::Brightness;
+use windows::Win32::Foundation::HANDLE;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LogTarget {
@@ -40,6 +41,9 @@ struct Daemon {
     last_session_pid: u32,
     off_logged: bool,
     dm_last_ignored_pid: u32,
+    /// 手动一键切换事件句柄（-Toggle / 桌面按钮 SetEvent 后由主循环消费）
+    toggle_event: Option<HANDLE>,
+    last_toggle_at: Option<Instant>,
 }
 
 impl Daemon {
@@ -154,6 +158,227 @@ fn ensure_running(cfg: &Config) -> i32 {
     }
 }
 
+/// 手动一键切换日志：同时写切换日志与空闲日志（原有日志格式）。
+/// 固定写空闲日志，避免游戏会话期间/恢复后 log_target 变化导致写错文件。
+fn toggle_log(d: &Daemon, level: &str, msg: &str) {
+    write_log(&d.cfg.toggle_log, level, msg);
+    write_log(&d.cfg.idle_log, level, msg);
+}
+
+fn push_unique_name(list: &mut Vec<String>, name: &str) {
+    let base = util::stem(name).to_lowercase();
+    if !base.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(&base)) {
+        list.push(base);
+    }
+}
+
+/// 手动一键切换（-Toggle / 桌面按钮）：不判断亮度，只看“相关名单”里软件的运行状态。
+/// 相关名单 = 空闲名单中正在运行的名字 ∪ 可恢复记录（状态文件 / d.cleaned / 应用目录缓存）里的名字。
+/// - 多数（≥ 一半）在运行 → 关闭：invoke_cleanup 写状态与目录缓存，并把 d.cleaned 设为待恢复清单，
+///   之后亮度回升或启动游戏仍会自动恢复，不会“杀了没地方恢复”；
+/// - 多数没运行 → 恢复：优先用状态文件里的待恢复清单，空则用 d.cleaned / 应用目录缓存。
+fn handle_toggle(d: &mut Daemon) {
+    // 2.5 秒内重复点击去抖（日志里提示，直接忽略）
+    if let Some(t) = d.last_toggle_at {
+        if t.elapsed() < Duration::from_millis(2500) {
+            toggle_log(d, "INFO", "手动切换：2.5 秒内重复触发，已忽略。");
+            return;
+        }
+    }
+    d.last_toggle_at = Some(Instant::now());
+
+    d.cfg.set_idle_profile();
+    let name_set = lists::target_name_set(
+        d.cfg.keep_work_apps,
+        d.cfg.kill_game_viewer,
+        d.cfg.kill_face_unlock,
+        d.cfg.idle_mode,
+    );
+    d.snapshot.refresh();
+
+    // 可恢复记录：状态文件 > d.cleaned > 应用目录缓存
+    let state_items: Vec<RestoreItem> = state::read_state(&d.cfg.state_file)
+        .map(|s| s.items)
+        .unwrap_or_default();
+    let (restore_src, restore_items): (&str, Vec<RestoreItem>) = if !state_items.is_empty() {
+        ("状态文件", state_items)
+    } else if !d.cleaned.is_empty() {
+        ("待恢复清单", d.cleaned.clone())
+    } else {
+        (
+            "应用目录缓存",
+            state::read_catalog(&d.cfg.apps_catalog_file),
+        )
+    };
+
+    // 相关名单
+    let mut list_names: Vec<String> = Vec::new();
+    for it in &restore_items {
+        push_unique_name(&mut list_names, &it.name);
+    }
+    // 正在运行的空闲名单目标（用 kill_plan 的当前快照：只看名单内的名字）
+    let mut running_names: Vec<String> = Vec::new();
+    for n in &name_set {
+        if d.snapshot.has_base(n) {
+            push_unique_name(&mut running_names, n);
+        }
+    }
+    let running_set = running_names.clone();
+    for n in &running_set {
+        push_unique_name(&mut list_names, n);
+    }
+    let total = list_names.len();
+    let running = list_names
+        .iter()
+        .filter(|n| running_set.iter().any(|r| r.eq_ignore_ascii_case(n)))
+        .count();
+    if total == 0 {
+        toggle_log(
+            d,
+            "INFO",
+            "手动切换：名单内没有运行中的软件，也没有可恢复的记录，无事可做。",
+        );
+        return;
+    }
+    let most_running = running * 2 >= total;
+    let running_text = if running_names.is_empty() {
+        "无".to_string()
+    } else {
+        running_names.join(", ")
+    };
+
+    if most_running {
+        // 多数在运行 → 关闭（与空闲清理共用 invoke_cleanup：写状态文件与应用目录缓存）
+        let snap = plan::new_kill_plan(&d.cfg);
+        toggle_log(
+            d,
+            "OK",
+            &format!(
+                "手动切换：相关软件 {} 个，其中运行 {} 个（{}）→ 多数在运行，判定为关闭。",
+                total, running, running_text
+            ),
+        );
+        if snap.plan.is_empty() {
+            toggle_log(
+                d,
+                "INFO",
+                &format!(
+                    "手动切换：判定关闭，但当前没有可关闭的计划进程（{}/{}）。",
+                    running, total
+                ),
+            );
+            return;
+        }
+        let n_proc = snap.plan.len();
+        // invoke_cleanup 的明细写到空闲日志，同时把新增部分同步进切换日志
+        let before = std::fs::read(&d.cfg.idle_log).unwrap_or_default();
+        let cleaned = plan::invoke_cleanup(&d.cfg, &d.cfg.idle_log, &snap.plan);
+        let after = std::fs::read(&d.cfg.idle_log).unwrap_or_default();
+        if after.len() > before.len() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&d.cfg.toggle_log)
+            {
+                use std::io::Write;
+                let _ = f.write_all(&after[before.len()..]);
+            }
+        }
+        let n_items = cleaned.len();
+        toggle_log(
+            d,
+            "OK",
+            &format!(
+                "手动切换：已关闭 {} 个进程（{} 项），已记录待恢复清单；之后亮度回升或启动游戏会自动恢复。",
+                n_proc, n_items
+            ),
+        );
+        if n_items > 0 {
+            d.cleaned = cleaned;
+            d.bks_after = 0;
+            d.last_bri_now = None;
+            d.next_bri_check_at = Some(Instant::now() + Duration::from_secs(30));
+        }
+        win::trim_working_set();
+    } else {
+        // 多数没运行 → 恢复
+        toggle_log(
+            d,
+            "OK",
+            &format!(
+                "手动切换：相关软件 {} 个，其中运行 {} 个（{}）→ 多数没运行，判定为恢复。",
+                total, running, running_text
+            ),
+        );
+        if restore_items.is_empty() {
+            toggle_log(d, "INFO", "手动切换：判定恢复，但没有可恢复的清单。");
+            return;
+        }
+        let n = restore_items.len();
+        let (ok, fail) = plan::restore_items(&d.cfg, &d.cfg.idle_log, &restore_items);
+        let lvl = if fail == 0 { "OK" } else { "WARN" };
+        toggle_log(
+            d,
+            lvl,
+            &format!(
+                "手动切换：从{}恢复 {} 项：成功 {}，失败 {}；已清空等待状态。",
+                restore_src, n, ok, fail
+            ),
+        );
+        state::clear_idle_state(&d.cfg.state_file);
+        d.cleaned.clear();
+        d.bks_after = 0;
+        win::trim_working_set();
+    }
+}
+
+/// `-Toggle` 客户端：通知常驻守护执行一次手动切换；守护没在运行时只写日志并退出。
+/// 不占单实例互斥体，只 SetEvent 后等守护在切换日志里写出处理结果（通常 0~4 秒）。
+fn run_toggle(cfg: &Config) -> i32 {
+    win::suppress_error_ui();
+    let log_len_before = std::fs::metadata(&cfg.toggle_log)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let signaled = win::signal_toggle_event().is_some();
+    if !signaled {
+        // 事件不存在：确认是否真没守护（互斥体探测）；若守护在跑但事件打不开，用请求文件兜底
+        let alive = matches!(win::mutex_state(win::DAEMON_MUTEX), win::MutexState::Held);
+        if alive {
+            let _ = std::fs::write(&cfg.request_file, format!("{}\r\n", log::now_str()));
+            write_log(
+                &cfg.toggle_log,
+                "WARN",
+                "手动切换：事件不可用，已写请求文件通知守护处理。",
+            );
+            return 0;
+        }
+        write_log(
+            &cfg.toggle_log,
+            "WARN",
+            "手动切换：单进程守护未运行，无法处理；请先运行 naraka_watcher.ps1 -Install。",
+        );
+        return 0;
+    }
+    // 等守护消费事件并开始写切换日志（主循环最坏约 4 秒轮询一次，给到 12 秒）
+    for _ in 0..120 {
+        win::sleep_ms(100);
+        let now_len = std::fs::metadata(&cfg.toggle_log)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if now_len > log_len_before {
+            // 再留 800ms 让关闭/恢复明细收尾
+            win::sleep_ms(800);
+            return 0;
+        }
+    }
+    write_log(
+        &cfg.toggle_log,
+        "WARN",
+        "手动切换：已通知守护，但 12 秒内未看到处理日志（守护可能正忙）。",
+    );
+    0
+}
+
 fn run_daemon(cfg: Config) -> i32 {
     win::com_init();
     win::suppress_error_ui();
@@ -192,6 +417,8 @@ fn run_daemon(cfg: Config) -> i32 {
         write_log(&cfg.idle_log, "WARN", "已有单进程守护在运行，本实例退出。");
         return 0;
     }
+    // 手动切换事件：本轮启动即创建（名称跨会话），供桌面按钮 / `-Toggle` 通知主循环
+    let toggle_event = win::create_toggle_event();
 
     write_log(
         &cfg.watcher_log,
@@ -232,6 +459,8 @@ fn run_daemon(cfg: Config) -> i32 {
         last_session_pid: 0,
         off_logged: false,
         dm_last_ignored_pid: 0,
+        toggle_event,
+        last_toggle_at: None,
     };
 
     // 重启接手：24h 内未恢复的状态继续等亮度回升
@@ -262,6 +491,18 @@ fn run_daemon(cfg: Config) -> i32 {
             continue;
         }
         d.off_logged = false;
+
+        // 1.5) 手动一键切换（桌面按钮 / -Toggle 置事件；naraka_toggle.request 兜底）
+        let toggle_hit = match d.toggle_event {
+            Some(ev) => win::take_toggle_event(ev),
+            None => false,
+        };
+        if toggle_hit || d.cfg.request_file.exists() {
+            if d.cfg.request_file.exists() {
+                let _ = std::fs::remove_file(&d.cfg.request_file);
+            }
+            handle_toggle(&mut d);
+        }
 
         // 2) 每 10 分钟收缩工作集
         if Instant::now() >= d.next_trim_at {
@@ -600,6 +841,9 @@ fn main() {
         // 看门狗模式：参数里没带 -IdleSeconds 等时 cfg 里已是默认值 600/5/20；
         // 但若带了 -IdleSeconds 等参数，只看 cfg 字段（与 -List 不冲突：不会进 run_daemon）
         ensure_running(&cfg)
+    } else if cfg.toggle {
+        // 手动一键切换客户端：只通知常驻守护，不占互斥体
+        run_toggle(&cfg)
     } else {
         run_daemon(cfg)
     };

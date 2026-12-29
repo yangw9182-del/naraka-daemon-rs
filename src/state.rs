@@ -75,9 +75,64 @@ pub fn clear_idle_state(path: &Path) {
     let _ = write_state(path, &st);
 }
 
+/// 应用目录缓存（naraka_apps_catalog.json）：记录见过的可恢复应用（名称/路径/参数/工作目录），
+/// 供手动一键切换在状态文件为空时仍能按名单恢复；与状态文件不同，它不随恢复/自愈清空。
+pub fn read_catalog(path: &Path) -> Vec<RestoreItem> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let clean = strip_bom(&raw).trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(items) = serde_json::from_str::<Vec<RestoreItem>>(clean) {
+        return items;
+    }
+    serde_json::from_str::<StateFile>(clean)
+        .map(|st| st.items)
+        .unwrap_or_default()
+}
+
+pub fn write_catalog(path: &Path, items: &[RestoreItem]) {
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    if serde::Serialize::serialize(&items, &mut ser).is_ok() {
+        let mut content = String::from_utf8_lossy(&buf).into_owned();
+        content.push_str("\r\n");
+        let _ = fs::write(path, content.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("naraka-cat-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("naraka_apps_catalog.json");
+        let items = vec![RestoreItem {
+            name: "Nexus".to_string(),
+            exe: r"C:\Program Files (x86)\Winstep\Nexus.exe".to_string(),
+            args: "autostart".to_string(),
+            work_dir: r"C:\Program Files (x86)\Winstep".to_string(),
+            mb: 15,
+        }];
+        write_catalog(&path, &items);
+        let got = read_catalog(&path);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "Nexus");
+        assert_eq!(got[0].args, "autostart");
+        // 兼容状态文件形状（带 CreatedAt/Items 的对象）
+        let nested = "\u{feff}{\"CreatedAt\":\"x\",\"GameExe\":\"\",\"Items\":[{\"Name\":\"arke\",\"Exe\":\"a.exe\",\"Args\":\"\",\"WorkDir\":\"\",\"MB\":1}]}";
+        fs::write(&path, nested).unwrap();
+        let got2 = read_catalog(&path);
+        assert_eq!(got2.len(), 1);
+        assert_eq!(got2[0].name, "arke");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip() {

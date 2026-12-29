@@ -8,7 +8,7 @@ use windows::core::{Interface, BOOL, BSTR, PCWSTR, PWSTR};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WPARAM,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
@@ -25,15 +25,15 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
-    InitializeProcThreadAttributeList, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
-    SetPriorityClass, Sleep, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
-    HIGH_PRIORITY_CLASS, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATE_PROCESS,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
-    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTF_USESHOWWINDOW, STARTUPINFOEXW, STARTUPINFOW,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenEventW, OpenMutexW, OpenProcess,
+    QueryFullProcessImageNameW, SetEvent, SetPriorityClass, Sleep, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+    EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT, HIGH_PRIORITY_CLASS,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATE_PROCESS, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    STARTF_USESHOWWINDOW, STARTUPINFOEXW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
 use windows::Win32::System::Wmi::{ISWbemLocator, ISWbemServices, SWbemLocator};
@@ -213,6 +213,13 @@ impl SnapshotCache {
 
     pub fn has_pid(&self, pid: u32) -> bool {
         self.procs.iter().any(|b| b.pid == pid)
+    }
+
+    /// 当前快照里是否有名为 `<base>.exe` 的进程（手动切换判断名单软件是否在运行用）。
+    pub fn has_base(&self, base: &str) -> bool {
+        self.procs
+            .iter()
+            .any(|b| stem(&b.name).eq_ignore_ascii_case(base))
     }
 
     pub fn other_with_base(&self, base: &str, exclude_pid: u32) -> bool {
@@ -519,6 +526,44 @@ pub fn hide_own_console() {
         }
         let _ = FreeConsole();
     }
+}
+
+/// 手动切换事件（自动复位）：桌面按钮 / `-Toggle` 通知常驻守护执行一次“多数在运行就关闭、多数没运行就恢复”。
+/// 事件对象跨会话可见（Global\），守护启动时创建并每轮 WaitForSingleObject(0) 消费，不注册即退出。
+pub const TOGGLE_EVENT: &str = "Global\\NarakaBoostToggleEvent_v1";
+
+/// 守护端创建手动切换事件对象（自动复位、初始无信号）；已在别处存在时打开并返回同一对象。
+pub fn create_toggle_event() -> Option<HANDLE> {
+    unsafe {
+        let wide: Vec<u16> = TOGGLE_EVENT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        match CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) {
+            Ok(h) => Some(h),
+            // 同名事件已存在（例如上次残留）：Open 返回同一内核对象
+            Err(_) => OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())).ok(),
+        }
+    }
+}
+
+/// 客户端（`-Toggle`）触发一次手动切换：打开已存在的事件置为有信号；没有守护时返回 None（不自行创建）。
+pub fn signal_toggle_event() -> Option<()> {
+    unsafe {
+        let wide: Vec<u16> = TOGGLE_EVENT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())).ok()?;
+        let r = SetEvent(h);
+        let _ = CloseHandle(h);
+        r.ok()
+    }
+}
+
+/// 主循环每轮非阻塞消费一次手动切换事件；有信号返回 true（自动复位事件读取即清除）。
+pub fn take_toggle_event(ev: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 }
 }
 
 /// 把进程级错误模式设为不弹任何系统对话框（写失败无介质、异常时无弹窗）。
